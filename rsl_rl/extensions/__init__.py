@@ -6,12 +6,15 @@
 """Extensions for the learning algorithms."""
 
 from .learned_dynamics import LearnedDynamics, WorldModel
+from .recurrent_dynamics import RecurrentDynamics, RecurrentWorldModel
 from .rnd import RandomNetworkDistillation, resolve_rnd_config
 from .symmetry import Symmetry, resolve_symmetry_config
 
 __all__ = [
     "LearnedDynamics",
     "RandomNetworkDistillation",
+    "RecurrentDynamics",
+    "RecurrentWorldModel",
     "Symmetry",
     "WorldModel",
     "resolve_rnd_config",

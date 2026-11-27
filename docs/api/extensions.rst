@@ -23,3 +23,11 @@ Learned Dynamics
 .. automodule:: rsl_rl.extensions.learned_dynamics
    :members:
    :undoc-members:
+
+
+Recurrent Dynamics
+------------------
+
+.. automodule:: rsl_rl.extensions.recurrent_dynamics
+   :members:
+   :undoc-members:

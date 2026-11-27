@@ -46,6 +46,13 @@ Algorithms
    The critic estimates the return beyond the rollout. The dynamics can come from the task or from the
    :class:`~rsl_rl.extensions.learned_dynamics.LearnedDynamics` extension.
 
+:class:`~rsl_rl.algorithms.mbpo_ppo.MBPOPPO`
+   Model-Based Policy Optimization with PPO (MBPO-PPO) updates the policy with PPO on simulator rollouts and on
+   rollouts imagined with the :class:`~rsl_rl.extensions.recurrent_dynamics.RecurrentDynamics` extension. Imagined
+   rewards are penalized by the epistemic uncertainty of the dynamics, which also allows training from a fixed
+   dataset. For more details, please check the `RWM <https://arxiv.org/abs/2501.10100>`__ and
+   `RWM-U <https://arxiv.org/abs/2504.16680>`__ papers.
+
 Models
 ^^^^^^
 
@@ -137,6 +144,11 @@ Extensions
 :class:`~rsl_rl.extensions.learned_dynamics.LearnedDynamics`
    Fits a world model to sequences of simulator transitions from replay. SHAC uses the model to generate
    differentiable rollouts from sampled states.
+
+:class:`~rsl_rl.extensions.recurrent_dynamics.RecurrentDynamics`
+   Fits a recurrent ensemble world model to autoregressive forecasts of simulator transitions from replay. MBPO-PPO
+   uses the model to imagine long rollouts from replayed histories and the disagreement of the ensemble as epistemic
+   uncertainty.
 
 Loggers
 ^^^^^^^

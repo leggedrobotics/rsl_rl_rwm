@@ -6,8 +6,9 @@
 """Learning algorithms."""
 
 from .distillation import Distillation
+from .mbpo_ppo import MBPOPPO
 from .ppo import PPO
 from .sac import SAC
 from .shac import SHAC
 
-__all__ = ["PPO", "SAC", "SHAC", "Distillation"]
+__all__ = ["MBPOPPO", "PPO", "SAC", "SHAC", "Distillation"]
