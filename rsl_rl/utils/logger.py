@@ -51,7 +51,7 @@ class Logger:
         # Create buffers
         self.ep_extras = []
         self.step_buffers: dict[str, deque] = {}
-        self.length_buffer = deque(maxlen=100)
+        self.length_buffer = deque(maxlen=min(100, self.num_envs))
         self.cur_step_sums: dict[str, torch.Tensor] = {}
         self.cur_episode_length = torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
         self._pending_sums: list[tuple[torch.Tensor, torch.Tensor]] = []
@@ -131,7 +131,7 @@ class Logger:
                     self._flush_pending_sums()
                     with torch.inference_mode(False):
                         self.cur_step_sums[key] = torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
-                    self.step_buffers[key] = deque(maxlen=100)
+                    self.step_buffers[key] = deque(maxlen=self.length_buffer.maxlen)
                 self.cur_step_sums[key] += value.detach().reshape(-1)
             self.cur_episode_length += 1
 

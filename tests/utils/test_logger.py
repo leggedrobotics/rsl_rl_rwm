@@ -126,7 +126,10 @@ class TestVideoUpload:
 
 
 def test_step_metrics_accumulate_over_completed_episodes(tmp_path: pathlib.Path) -> None:
-    """Custom metrics preserve partial episodes across logging calls and reset environments independently."""
+    """Custom metrics preserve partial episodes across logging calls and reset environments independently.
+
+    The averages cover at most one completed episode per environment.
+    """
     logger = _make_logger(tmp_path, num_envs=2)
     with torch.inference_mode():
         logger.process_env_step(
@@ -152,9 +155,9 @@ def test_step_metrics_accumulate_over_completed_episodes(tmp_path: pathlib.Path)
         {"Training/mean_reward": torch.tensor([5.0, 50.0]), "Custom/total": torch.tensor([6.0, 60.0])},
     )
     _log(logger, 2)
-    assert logger.writer.scalars["Training/mean_reward"] == 33.0
-    assert logger.writer.scalars["Custom/total"] == 44.0
-    assert logger.writer.scalars["Training/mean_episode_length"] == 2.0
+    assert logger.writer.scalars["Training/mean_reward"] == 44.5
+    assert logger.writer.scalars["Custom/total"] == 56.0
+    assert logger.writer.scalars["Training/mean_episode_length"] == 2.5
     torch.testing.assert_close(logger.cur_step_sums["Custom/total"], torch.zeros(2))
 
 
