@@ -1,12 +1,14 @@
-# Copyright (c) 2021-2025, ETH Zurich and NVIDIA CORPORATION
+# Copyright (c) 2021-2026, ETH Zurich and NVIDIA CORPORATION
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Implementation of different RL agents."""
+"""Learning algorithms."""
 
 from .distillation import Distillation
-from .ppo import PPO
 from .mbpo_ppo import MBPOPPO
+from .ppo import PPO
+from .sac import SAC
+from .shac import SHAC
 
-__all__ = ["PPO", "Distillation", "MBPOPPO"]
+__all__ = ["MBPOPPO", "PPO", "SAC", "SHAC", "Distillation"]

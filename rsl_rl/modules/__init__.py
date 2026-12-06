@@ -1,22 +1,45 @@
-# Copyright (c) 2021-2025, ETH Zurich and NVIDIA CORPORATION
+# Copyright (c) 2021-2026, ETH Zurich and NVIDIA CORPORATION
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Definitions for neural-network components for RL-agents."""
+"""Building blocks for neural models."""
 
-from .actor_critic import ActorCritic
-from .actor_critic_recurrent import ActorCriticRecurrent
-from .rnd import *
-from .student_teacher import StudentTeacher
-from .student_teacher_recurrent import StudentTeacherRecurrent
-from .symmetry import *
-from .system_dynamics import SystemDynamicsEnsemble
+from .cnn import CNN
+from .distribution import (
+    BetaDistribution,
+    Distribution,
+    GaussianDistribution,
+    HeteroscedasticGaussianDistribution,
+    SquashedGaussianDistribution,
+)
+from .equivariant import (
+    EquivariantGaussianDistribution,
+    EquivariantLinear,
+    EquivariantMLP,
+    SignedPermutation,
+    SymmetricEmpiricalNormalization,
+)
+from .mlp import MLP, ResidualMLP
+from .normalization import EmpiricalDiscountedVariationNormalization, EmpiricalNormalization
+from .rnn import RNN, HiddenState
 
 __all__ = [
-    "ActorCritic",
-    "ActorCriticRecurrent",
-    "StudentTeacher",
-    "StudentTeacherRecurrent",
-    "SystemDynamicsEnsemble",
+    "CNN",
+    "MLP",
+    "RNN",
+    "BetaDistribution",
+    "Distribution",
+    "EmpiricalDiscountedVariationNormalization",
+    "EmpiricalNormalization",
+    "EquivariantGaussianDistribution",
+    "EquivariantLinear",
+    "EquivariantMLP",
+    "GaussianDistribution",
+    "HeteroscedasticGaussianDistribution",
+    "HiddenState",
+    "ResidualMLP",
+    "SignedPermutation",
+    "SquashedGaussianDistribution",
+    "SymmetricEmpiricalNormalization",
 ]

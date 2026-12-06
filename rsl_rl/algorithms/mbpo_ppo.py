@@ -1,580 +1,420 @@
-# Copyright (c) 2021-2025, ETH Zurich and NVIDIA CORPORATION
+# Copyright (c) 2021-2026, ETH Zurich and NVIDIA CORPORATION
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
+
 
 from __future__ import annotations
 
 import torch
 import torch.nn as nn
-import torch.optim as optim
-from tensordict import TensorDict
 import warnings
-
-from rsl_rl.modules import ActorCritic
-from rsl_rl.modules import SystemDynamicsEnsemble
-from rsl_rl.modules.rnd import RandomNetworkDistillation
-from rsl_rl.storage import RolloutStorage
-from rsl_rl.utils import string_to_callable
-from rsl_rl.storage.replay_buffer import ReplayBuffer
+from collections.abc import Generator
+from tensordict import TensorDict
+from typing import Any
 
 from rsl_rl.algorithms.ppo import PPO
+from rsl_rl.env import VecEnv
+from rsl_rl.env.differentiable_task import DifferentiableTask, concatenate_observation_set
+from rsl_rl.extensions import resolve_symmetry_config
+from rsl_rl.extensions.recurrent_dynamics import RecurrentDynamics, RecurrentRolloutState
+from rsl_rl.models import MLPModel
+from rsl_rl.storage import RolloutStorage
+from rsl_rl.utils import resolve_class, resolve_obs_groups
 
 
 class MBPOPPO(PPO):
-    """Proximal Policy Optimization algorithm (https://arxiv.org/abs/1707.06347)."""
+    """Model-Based Policy Optimization with PPO.
 
-    actor_critic: ActorCritic
-    """The actor critic module."""
-    system_dynamics: SystemDynamicsEnsemble
-    """The system dynamics ensemble module."""
-    
+    The algorithm fits recurrent ensemble dynamics to simulator experience and optimizes the policy with PPO on
+    simulator rollouts and on rollouts imagined with the learned dynamics. Imagined episodes persist across updates,
+    restart from replayed states and are penalized by the epistemic uncertainty of the dynamics.
+
+    References:
+        - Janner et al. "When to Trust Your Model: Model-Based Policy Optimization." NeurIPS (2019).
+        - Li et al. "Robotic World Model: A Neural Network Simulator for Robust Policy Optimization in Robotics."
+          arXiv preprint arXiv:2501.10100 (2025).
+        - Li et al. "Uncertainty-Aware Robotic World Model Makes Offline Model-Based Reinforcement Learning Work on
+          Real Robots." arXiv preprint arXiv:2504.16680 (2025).
+    """
+
     def __init__(
         self,
-        policy,
-        system_dynamics,
-        state_normalizer,
-        action_normalizer,
-        num_learning_epochs=5,
-        num_mini_batches=4,
-        clip_param=0.2,
-        gamma=0.99,
-        lam=0.95,
-        value_loss_coef=1.0,
-        entropy_coef=0.01,
-        policy_learning_rate=0.001,
-        max_grad_norm=1.0,
-        use_clipped_value_loss=True,
-        schedule="adaptive",
-        desired_kl=0.01,
-        device="cpu",
-        normalize_advantage_per_mini_batch=False,
-        # System dynamics parameters
-        system_dynamics_learning_rate=1e-3,
-        system_dynamics_weight_decay=0.0,
-        system_dynamics_forecast_horizon=1,
-        system_dynamics_loss_weights={"state": 1.0, "sequence": 1.0, "bound": 1.0, "extension": 1.0, "contact": 1.0, "termination": 1.0},
-        system_dynamics_num_mini_batches=10,
-        system_dynamics_mini_batch_size=1000,
-        system_dynamics_replay_buffer_size=10000,
-        system_dynamics_num_eval_trajectories=10,
-        system_dynamics_len_eval_trajectory=400,
-        system_dynamics_eval_traj_noise_scale=[0.1, 0.2, 0.4, 0.5, 0.8],
-        # RND parameters
-        rnd_cfg: dict | None = None,
-        # Symmetry parameters
-        symmetry_cfg: dict | None = None,
-        # Distributed training parameters
-        multi_gpu_cfg: dict | None = None,
-    ):
-        super().__init__(
-            policy=policy,
-            num_learning_epochs=num_learning_epochs,
-            num_mini_batches=num_mini_batches,
-            clip_param=clip_param,
-            gamma=gamma,
-            lam=lam,
-            value_loss_coef=value_loss_coef,
-            entropy_coef=entropy_coef,
-            learning_rate=policy_learning_rate,
-            max_grad_norm=max_grad_norm,
-            use_clipped_value_loss=use_clipped_value_loss,
-            schedule=schedule,
-            desired_kl=desired_kl,
-            device=device,
-            normalize_advantage_per_mini_batch=normalize_advantage_per_mini_batch,
-            rnd_cfg=rnd_cfg,
-            symmetry_cfg=symmetry_cfg,
-            multi_gpu_cfg=multi_gpu_cfg,
+        actor: MLPModel,
+        critic: MLPModel,
+        storage: RolloutStorage,
+        task: DifferentiableTask,
+        obs_groups: dict[str, list[str]],
+        dynamics: RecurrentDynamics,
+        imagination_storage: RolloutStorage | None = None,
+        # Imagination parameters
+        max_imagined_episode_length: int = 256,
+        uncertainty_penalty_weight: float = 0.0,
+        use_real_rollouts: bool = True,
+        # World model optimizer parameters
+        world_model_learning_rate: float = 1e-3,
+        world_model_weight_decay: float = 0.0,
+        # Checkpoint parameters
+        load_policy: bool = True,
+        load_world_model: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        """Initialize PPO with learned dynamics and an optional storage for imagined rollouts.
+
+        Args:
+            actor: Feed-forward policy.
+            critic: Feed-forward value function.
+            storage: Storage of the simulator rollout.
+            task: Task that computes the observations, rewards and terminations of imagined states.
+            obs_groups: Observation groups of the actor, the critic and the dynamics.
+            dynamics: Learned dynamics fitted to the simulator experience.
+            imagination_storage: Storage of the imagined rollout. None disables imagination.
+            max_imagined_episode_length: Number of steps after which an imagined episode restarts from replay.
+            uncertainty_penalty_weight: Weight of the epistemic uncertainty added to the reward of each imagined step.
+            use_real_rollouts: Whether the policy is also updated on the simulator rollouts.
+            world_model_learning_rate: Learning rate of the world model.
+            world_model_weight_decay: Weight decay of the world model.
+            load_policy: Whether a checkpoint provides the policy and its training state by default. False trains the
+                policy from scratch.
+            load_world_model: Whether a checkpoint provides the world model by default. False fits the world model
+                from scratch.
+            **kwargs: Arguments of :class:`~rsl_rl.algorithms.ppo.PPO`.
+        """
+        if actor.is_recurrent or critic.is_recurrent:
+            raise ValueError("MBPOPPO requires a feed-forward actor and critic.")
+        if kwargs.get("rnd_cfg") is not None:
+            raise ValueError("MBPOPPO does not support RND.")
+        if kwargs.get("multi_gpu_cfg") is not None:
+            raise ValueError("MBPOPPO does not support distributed training.")
+        if imagination_storage is None and not use_real_rollouts:
+            raise ValueError("MBPOPPO requires real or imagined rollouts to update the policy.")
+        super().__init__(actor, critic, storage, **kwargs)
+
+        self.task = task
+        self.obs_groups = obs_groups
+        self.dynamics = dynamics
+        self.imagination_storage = imagination_storage
+        self.max_imagined_episode_length = max_imagined_episode_length
+        self.uncertainty_penalty_weight = uncertainty_penalty_weight
+        self.use_real_rollouts = use_real_rollouts
+        self.load_policy = load_policy
+        self.load_world_model = load_world_model
+        self._world_model_optimizer_cfg = {"lr": world_model_learning_rate, "weight_decay": world_model_weight_decay}
+        self.world_model_optimizer = torch.optim.Adam(
+            dynamics.world_model.parameters(), **self._world_model_optimizer_cfg
         )
-        
-        self.system_dynamics_learning_rate = system_dynamics_learning_rate
-        self.system_dynamics_weight_decay = system_dynamics_weight_decay
-        self.imagination_storage = None  # initialized later
-        # System dynamics components
-        self.system_dynamics = system_dynamics
-        self.system_dynamics.to(self.device)
-        self.system_replay_buffer = ReplayBuffer(
-            [system_dynamics.state_dim, system_dynamics.action_dim, system_dynamics.extension_dim, system_dynamics.contact_dim, system_dynamics.termination_dim],
-            system_dynamics_replay_buffer_size,
-            device
-            )
-        self.system_dynamics_optimizer = optim.Adam(self.system_dynamics.parameters(), lr=system_dynamics_learning_rate, weight_decay=system_dynamics_weight_decay)
-        
-        # System dynamics parameters
-        self.system_dynamics_forecast_horizon = system_dynamics_forecast_horizon
-        self.system_dynamics_loss_weights = system_dynamics_loss_weights
-        self.system_dynamics_num_mini_batches = system_dynamics_num_mini_batches
-        self.system_dynamics_mini_batch_size = system_dynamics_mini_batch_size
-        self.system_dynamics_num_eval_trajectories = system_dynamics_num_eval_trajectories
-        self.system_dynamics_len_eval_trajectory = system_dynamics_len_eval_trajectory
-        self.system_dynamics_eval_traj_noise_scale = system_dynamics_eval_traj_noise_scale
 
-        self.state_normalizer = state_normalizer
-        self.action_normalizer = action_normalizer
+        # Observation groups read by the actor and critic, shared by the real and imagined storage
+        self._policy_obs_keys = list(dict.fromkeys(key for name in ("actor", "critic") for key in obs_groups[name]))
+        self._final_obs_keys = list(
+            dict.fromkeys(key for name in ("state", "labels", "prev_action") for key in obs_groups.get(name, ()))
+        )
 
-    def init_storage(self, training_type, num_envs, num_transitions_per_env, obs, actions_shape, imagination=False):
-        if imagination:
-            imagination_obs = TensorDict(
-                {
-                    key: torch.zeros(num_envs, value.shape[1], device=value.device) for key, value in obs.items()
-                },
-                batch_size=[num_envs],
-                device=obs.device,
-            )
-            self.imagination_storage = RolloutStorage(
-                training_type,
-                num_envs,
-                num_transitions_per_env,
-                imagination_obs,
-                actions_shape,
-                self.device,
-            )
-        else:
-            super().init_storage(training_type, num_envs, num_transitions_per_env, obs, actions_shape)
-    
-    def process_env_step(self, obs, rewards, dones, extras, imagination=False):
-        # Record the rewards and dones
-        # Note: we clone here because later on we bootstrap the rewards based on timeouts
-        self.transition.rewards = rewards.clone()
-        self.transition.dones = dones
+        # Initialize update counter and collection state
+        self.num_updates = 0
+        self._transition_start: TensorDict | None = None
+        self._rollout: RecurrentRolloutState | None = None
+        num_imagined_envs = imagination_storage.num_envs if imagination_storage is not None else 0
+        self._imagined_episode_length = torch.zeros(num_imagined_envs, dtype=torch.long, device=self.device)
+        self._imagined_episode_return = torch.zeros(num_imagined_envs, device=self.device)
 
-        # Compute the intrinsic rewards and add to extrinsic rewards
-        if self.rnd:
-            # Compute the intrinsic rewards
-            self.intrinsic_rewards = self.rnd.get_intrinsic_reward(obs)
-            # Add intrinsic rewards to extrinsic rewards
-            self.transition.rewards += self.intrinsic_rewards
+    def act(self, obs: TensorDict) -> torch.Tensor:
+        """Record the physical start of the transition and sample actions."""
+        self._transition_start = TensorDict(
+            {name: concatenate_observation_set(obs, self.obs_groups, name) for name in ("state", "goal", "context")},
+            batch_size=obs.batch_size,
+        )
+        actions = super().act(obs.select(*self._policy_obs_keys))
+        self._transition_start["actions"] = actions
+        return actions
 
-        # Bootstrapping on time outs
-        if "time_outs" in extras:
-            self.transition.rewards += self.gamma * torch.squeeze(
-                self.transition.values * extras["time_outs"].unsqueeze(1).to(self.device), 1
-            )
-
-        # record the transition
-        if imagination:
-            self.imagination_storage.add_transitions(self.transition)
-        else:
-            self.storage.add_transitions(self.transition)
+    def process_env_step(
+        self, obs: TensorDict, rewards: torch.Tensor, dones: torch.Tensor, extras: dict
+    ) -> dict[str, torch.Tensor]:
+        """Record the physical successor captured before resets and the policy transition."""
+        if self._transition_start is None:
+            raise RuntimeError("act() must precede process_env_step().")
+        if extras.get("final_obs") is None or extras.get("final_obs_every_step") is not True:
+            raise ValueError("MBPOPPO requires every-step extras['final_obs'] with final_obs_every_step=True.")
+        self.dynamics.observe(
+            self._transition_start,
+            obs.select(*self.obs_groups["state"]),
+            extras["final_obs"].select(*self._final_obs_keys).to(self.device),
+            dones.reshape(-1).bool(),
+        )
+        self.dynamics.advance()
+        self._transition_start = None
+        if self._collects_real_rollouts:
+            return super().process_env_step(obs, rewards, dones, extras)
         self.transition.clear()
-        self.policy.reset(dones)
+        return {"Training/mean_reward": rewards}
 
-    def fill_history_buffer(self, obs):
-        system_state = obs["system_state"]
-        system_action = obs["system_action"]
-        system_extension = obs.get("system_extension")
-        system_contact = obs.get("system_contact")
-        system_termination = obs.get("system_termination")
-        system_state = self.state_normalizer(system_state)
-        system_action = self.action_normalizer(system_action)
-
-        self.system_replay_buffer.insert(
-            [
-                system_state.unsqueeze(1),
-                system_action.unsqueeze(1),
-                system_extension.unsqueeze(1) if system_extension is not None else None,
-                system_contact.unsqueeze(1) if system_contact is not None else None,
-                system_termination.unsqueeze(1) if system_termination is not None else None,
-                ]
-            )
-
-    def compute_returns(self, obs, imagination=False):
-        if imagination:
-            # compute value for the last step
-            last_values = self.policy.evaluate(obs).detach()
-            self.imagination_storage.compute_returns(
-                last_values, self.gamma, self.lam, normalize_advantage=not self.normalize_advantage_per_mini_batch
-            )
-        else:
+    def compute_returns(self, obs: TensorDict) -> None:
+        """Compute return and advantage targets of the real rollout."""
+        if self._collects_real_rollouts:
             super().compute_returns(obs)
 
-    def update_system_dynamics(self):
-        mean_system_state_loss = 0
-        mean_system_sequence_loss = 0
-        mean_system_bound_loss = 0
-        mean_system_kl_loss = 0
-        mean_system_extension_loss = 0
-        mean_system_contact_loss = 0
-        mean_system_termination_loss = 0
-        system_generator = self.system_replay_buffer.mini_batch_generator(
-            self.system_dynamics.history_horizon + self.system_dynamics_forecast_horizon,
-            self.system_dynamics_num_mini_batches,
-            self.system_dynamics_mini_batch_size,
-        )
-        for system_state_batch, system_action_batch, system_extension_batch, system_contact_batch, system_termination_batch in system_generator:
-            self.system_dynamics.reset()
-            state_loss, sequence_loss, bound_loss, kl_loss, extension_loss, contact_loss, termination_loss = self.system_dynamics.compute_loss(
-                system_state_batch,
-                system_action_batch,
-                system_extension_batch,
-                system_contact_batch,
-                system_termination_batch,
-                bootstrap=True
-            )
-            loss = (
-                self.system_dynamics_loss_weights["state"] * state_loss
-                + self.system_dynamics_loss_weights["sequence"] * sequence_loss
-                + self.system_dynamics_loss_weights["bound"] * bound_loss
-                + self.system_dynamics_loss_weights["kl"] * kl_loss
-                + self.system_dynamics_loss_weights["extension"] * extension_loss
-                + self.system_dynamics_loss_weights["contact"] * contact_loss
-                + self.system_dynamics_loss_weights["termination"] * termination_loss
-            )
-            self.system_dynamics_optimizer.zero_grad()
-            loss.backward()
-            nn.utils.clip_grad_norm_(self.system_dynamics.parameters(), self.max_grad_norm)
-            self.system_dynamics_optimizer.step()
-            mean_system_state_loss += state_loss.item()
-            mean_system_sequence_loss += sequence_loss.item()
-            mean_system_bound_loss += bound_loss.item()
-            mean_system_kl_loss += kl_loss.item()
-            mean_system_extension_loss += extension_loss.item()
-            mean_system_contact_loss += contact_loss.item()
-            mean_system_termination_loss += termination_loss.item()
-    
-        system_dynamics_num_updates = self.system_dynamics_num_mini_batches
-        mean_system_state_loss /= system_dynamics_num_updates
-        mean_system_sequence_loss /= system_dynamics_num_updates
-        mean_system_bound_loss /= system_dynamics_num_updates
-        mean_system_kl_loss /= system_dynamics_num_updates
-        mean_system_extension_loss /= system_dynamics_num_updates
-        mean_system_contact_loss /= system_dynamics_num_updates
-        mean_system_termination_loss /= system_dynamics_num_updates
-        return mean_system_state_loss, mean_system_sequence_loss, mean_system_bound_loss, mean_system_kl_loss, mean_system_extension_loss, mean_system_contact_loss, mean_system_termination_loss
-    
-    def evaluate_system_dynamics(self):
-        system_generator = self.system_replay_buffer.mini_batch_generator(
-            self.system_dynamics_len_eval_trajectory,
-            1,
-            self.system_dynamics_num_eval_trajectories,
-        )
-        state_traj, action_traj, extension_traj, contact_traj, termination_traj = next(system_generator)
-        state_traj_pred, _, _, action_traj_pred, extension_traj_pred, contact_traj_pred, termination_traj_pred = self.system_dynamics_autoregressive_prediction(state_traj, action_traj, extension_traj, contact_traj, termination_traj)
-        traj_autoregressive_error = ((state_traj_pred[:, self.system_dynamics.history_horizon:] - state_traj[:, self.system_dynamics.history_horizon:]).abs().sum(dim=-1) / state_traj[:, self.system_dynamics.history_horizon:].abs().sum(dim=-1)).mean().item()
-        traj_autoregressive_error_noised_dict = {}
-        for noise_scale in self.system_dynamics_eval_traj_noise_scale:
-            state_traj_noised = state_traj + torch.randn_like(state_traj) * noise_scale
-            action_traj_noised = action_traj + torch.randn_like(action_traj) * noise_scale
-            state_traj_pred_noised, _, _, _, _, _, _ = self.system_dynamics_autoregressive_prediction(state_traj_noised, action_traj_noised, extension_traj, contact_traj, termination_traj)
-            traj_autoregressive_error_noised = ((state_traj_pred_noised[:, self.system_dynamics.history_horizon:] - state_traj_noised[:, self.system_dynamics.history_horizon:]).abs().sum(dim=-1) / state_traj_noised[:, self.system_dynamics.history_horizon:].abs().sum(dim=-1)).mean().item()
-            traj_autoregressive_error_noised_dict[noise_scale] = traj_autoregressive_error_noised
+    def update(self) -> tuple[dict[str, float], dict[str, float]]:
+        """Fit the dynamics, imagine rollouts and run the PPO update on the real and imagined rollouts.
 
-        return state_traj, action_traj, extension_traj, contact_traj, termination_traj, state_traj_pred, action_traj_pred, extension_traj_pred, contact_traj_pred, termination_traj_pred, traj_autoregressive_error, traj_autoregressive_error_noised_dict
+        Returns:
+            The mean losses and the statistics of the world model, the imagined rollouts and the policy update.
+        """
+        loss_dict, stats_dict = self._update_world_model()
+        storages = [self.storage] if self._collects_real_rollouts else []
+        if self._updates_policy and self.imagination_storage is not None and self.dynamics.ready:
+            stats_dict.update(self._imagine())
+            storages.append(self.imagination_storage)
+        if storages:
+            real_storage = self.storage
+            self.storage = storages[0] if len(storages) == 1 else _JointRolloutStorage(storages)  # type: ignore
+            try:
+                policy_loss_dict, policy_stats_dict = super().update()
+            finally:
+                self.storage = real_storage
+            loss_dict.update(policy_loss_dict)
+            stats_dict.update(policy_stats_dict)
+        self.num_updates += 1
+        return loss_dict, stats_dict
 
-    def system_dynamics_autoregressive_prediction(self, state_traj, action_traj, extension_traj, contact_traj, termination_traj):
-        state_traj_pred = torch.zeros_like(state_traj, device=self.device)
-        aleatoric_uncertainty_traj_pred = torch.zeros(state_traj.shape[0], state_traj.shape[1], device=self.device)
-        epistemic_uncertainty_traj_pred = torch.zeros(state_traj.shape[0], state_traj.shape[1], device=self.device)
-        action_traj_pred = action_traj.clone()
-        extension_traj_pred = torch.zeros_like(extension_traj, device=self.device) if extension_traj is not None else None
-        contact_traj_pred = torch.zeros_like(contact_traj, device=self.device) if contact_traj is not None else None
-        termination_traj_pred = torch.zeros_like(termination_traj, device=self.device) if termination_traj is not None else None
-        
-        state_traj_pred[:, :self.system_dynamics.history_horizon] = state_traj[:, :self.system_dynamics.history_horizon]
-        if extension_traj_pred is not None:
-            extension_traj_pred[:, :self.system_dynamics.history_horizon] = extension_traj[:, :self.system_dynamics.history_horizon]
-        if contact_traj_pred is not None:
-            contact_traj_pred[:, :self.system_dynamics.history_horizon] = contact_traj[:, :self.system_dynamics.history_horizon]
-        if termination_traj_pred is not None:
-            termination_traj_pred[:, :self.system_dynamics.history_horizon] = termination_traj[:, :self.system_dynamics.history_horizon]
+    def train_mode(self) -> None:
+        """Set train mode for learnable models."""
+        super().train_mode()
+        self.dynamics.world_model.train()
 
-        self.system_dynamics.reset()
-        with torch.inference_mode():
-            for i in range(self.system_dynamics.history_horizon, self.system_dynamics_len_eval_trajectory):
-                if self.system_dynamics.architecture_config["type"] in ["rnn", "rssm"] and i > self.system_dynamics.history_horizon:
-                    state_input = state_traj_pred[:, i - 1:i]
-                    action_input = action_traj_pred[:, i - 1:i]
-                else:
-                    state_input = state_traj_pred[:, i - self.system_dynamics.history_horizon:i]
-                    action_input = action_traj_pred[:, i - self.system_dynamics.history_horizon:i]
-                state_pred, aleatoric_uncertainty, epistemic_uncertainty, extension_pred, contact_pred, termination_pred = self.system_dynamics.forward(state_input, action_input)
-                state_traj_pred[:, i] = state_pred
-                aleatoric_uncertainty_traj_pred[:, i] = aleatoric_uncertainty
-                epistemic_uncertainty_traj_pred[:, i] = epistemic_uncertainty
-                if extension_traj_pred is not None and extension_pred is not None:
-                    extension_traj_pred[:, i] = extension_pred
-                if contact_traj_pred is not None and contact_pred is not None:
-                    contact_traj_pred[:, i] = torch.sigmoid(contact_pred).round().int()
-                if termination_traj_pred is not None and termination_pred is not None:
-                    termination_traj_pred[:, i] = torch.sigmoid(termination_pred).round().int()
-        return state_traj_pred, aleatoric_uncertainty_traj_pred, epistemic_uncertainty_traj_pred, action_traj_pred, extension_traj_pred, contact_traj_pred, termination_traj_pred
+    def eval_mode(self) -> None:
+        """Set evaluation mode for learnable models."""
+        super().eval_mode()
+        self.dynamics.world_model.eval()
 
+    def save(self) -> dict:
+        """Return a dict of all models for saving."""
+        saved_dict = super().save()
+        saved_dict["world_model_state_dict"] = self.dynamics.world_model.state_dict()
+        saved_dict["world_model_optimizer_state_dict"] = self.world_model_optimizer.state_dict()
+        return saved_dict
 
-    def prepare_imagination(self):
-        imagination_generator = self.system_replay_buffer.mini_batch_generator(self.system_dynamics.history_horizon, 1, self.imagination_storage.num_envs)
-        imagination_state_history, imagination_action_history = next(imagination_generator)[:2]
-        return imagination_state_history, imagination_action_history
+    def get_default_load_cfg(self) -> dict:
+        """Return the default selection for resuming this algorithm's own checkpoints.
 
-    def mini_batch_generator_combined(self, real_storage, imagination_storage):
-        real_generator = real_storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
-        imagination_generator = imagination_storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
-        for real_batch, imagination_batch in zip(real_generator, imagination_generator):
-            combined_batch = []
-            for real_batch_term, imagination_batch_term in zip(real_batch, imagination_batch):
-                if isinstance(real_batch_term, torch.Tensor) and isinstance(imagination_batch_term, torch.Tensor):
-                    combined_term = torch.cat([real_batch_term, imagination_batch_term], dim=0)
-                elif isinstance(real_batch_term, TensorDict) and isinstance(imagination_batch_term, TensorDict):
-                    combined_term = TensorDict(
-                        {
-                            key: torch.cat([real_batch_term[key], imagination_batch_term[key]], dim=0)
-                            for key in real_batch_term.keys()
-                        },
-                        batch_size=[real_batch_term.batch_size[0] + imagination_batch_term.batch_size[0]],
-                        device=real_batch_term.device,
-                    )
-                else:
-                    combined_term = real_batch_term
-                combined_batch.append(combined_term)
-            yield tuple(combined_batch)
+        The world model is included unless it was initialized from its own checkpoint or ``load_world_model`` is
+        disabled, so that the policy can be resumed with a world model from another source or from scratch. The policy
+        and its training state are included unless ``load_policy`` is disabled, so that a policy can be trained from
+        scratch with the world model of a checkpoint.
+        """
+        load_cfg = super().get_default_load_cfg() if self.load_policy else {}
+        load_world_model = self.load_world_model and self.dynamics.load_path is None
+        return {**load_cfg, "world_model": load_world_model}
 
-    def update(self, imagination=False):  # noqa: C901
-        mean_value_loss = 0
-        mean_surrogate_loss = 0
-        mean_entropy = 0
-        # -- RND loss
-        if self.rnd:
-            mean_rnd_loss = 0
-        else:
-            mean_rnd_loss = None
-        # -- Symmetry loss
-        if self.symmetry:
-            mean_symmetry_loss = 0
-        else:
-            mean_symmetry_loss = None
+    def load(self, loaded_dict: dict, load_cfg: dict | None, strict: bool) -> bool:
+        """Load specified models from a saved dict and discard the replay and imagined rollouts.
 
-        # generator for mini batches
-        if imagination:
-            generator = self.mini_batch_generator_combined(self.storage, self.imagination_storage)
-        else:
-            if self.policy.is_recurrent:
-                generator = self.storage.recurrent_mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
+        The world-model optimizer keeps its configured learning rate and weight decay when its state is restored.
+        """
+        if load_cfg is None:
+            load_cfg = self.get_default_load_cfg()
+        if load_cfg.get("world_model"):
+            if "world_model_state_dict" in loaded_dict:
+                self.dynamics.world_model.load_state_dict(loaded_dict["world_model_state_dict"], strict=strict)
+                if load_cfg.get("optimizer"):
+                    self.world_model_optimizer.load_state_dict(loaded_dict["world_model_optimizer_state_dict"])
+                    for group in self.world_model_optimizer.param_groups:
+                        group.update(self._world_model_optimizer_cfg)
             else:
-                generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
+                warnings.warn("Checkpoint contains no world model; keeping the current one.", stacklevel=2)
+        self.dynamics.clear()
+        self._transition_start = None
+        self._rollout = None
+        return super().load(loaded_dict, load_cfg, strict)
 
-        # iterate over batches
-        for (
-            obs_batch,
-            actions_batch,
-            target_values_batch,
-            advantages_batch,
-            returns_batch,
-            old_actions_log_prob_batch,
-            old_mu_batch,
-            old_sigma_batch,
-            hid_states_batch,
-            masks_batch,
-        ) in generator:
+    @staticmethod
+    def construct_algorithm(obs: TensorDict, env: VecEnv, cfg: dict, device: str) -> MBPOPPO:
+        """Construct the task, the learned dynamics and the PPO components."""
+        # Resolve class callables and configs
+        alg_class, alg_cfg = resolve_class(cfg["algorithm"])
+        task_class, task_cfg = resolve_class(alg_cfg.pop("task_cfg"))
+        world_model_cfg = alg_cfg.pop("world_model_cfg")
+        num_imagined_envs = alg_cfg.pop("num_imagined_envs", 0)
+        horizon = alg_cfg.pop("horizon", cfg["num_steps_per_env"])
+        alg_cfg.pop("share_cnn_encoders", None)
+        actor_class, actor_cfg = resolve_class(cfg["actor"])
+        critic_class, critic_cfg = resolve_class(cfg["critic"])
 
-            # number of augmentations per sample
-            # we start with 1 and increase it if we use symmetry augmentation
-            num_aug = 1
-            # original batch size
-            # we assume policy group is always there and needs augmentation
-            original_batch_size = obs_batch["policy"].shape[0]
+        # Resolve symmetry config if used
+        alg_cfg = resolve_symmetry_config(alg_cfg, env)
 
-            # check if we should normalize advantages per mini batch
-            if self.normalize_advantage_per_mini_batch:
-                with torch.no_grad():
-                    advantages_batch = (advantages_batch - advantages_batch.mean()) / (advantages_batch.std() + 1e-8)
+        # Resolve observation groups
+        if "state" not in cfg["obs_groups"]:
+            raise ValueError("MBPOPPO requires the 'state' observation set.")
+        cfg["obs_groups"] = obs_groups = resolve_obs_groups(obs, cfg["obs_groups"], ["actor", "critic"])
+        policy_obs_keys = list(dict.fromkeys(key for name in ("actor", "critic") for key in obs_groups[name]))
+        example = obs.to(device)
 
-            # Perform symmetric augmentation
-            if self.symmetry and self.symmetry["use_data_augmentation"]:
-                # augmentation using symmetry
-                data_augmentation_func = self.symmetry["data_augmentation_func"]
-                # returned shape: [batch_size * num_aug, ...]
-                obs_batch, actions_batch = data_augmentation_func(  # TODO: needs changes on the isaac lab side
-                    obs=obs_batch,
-                    actions=actions_batch,
-                    env=self.symmetry["_env"],
-                )
-                # compute number of augmentations per sample
-                # we assume policy group is always there and needs augmentation
-                num_aug = int(obs_batch["policy"].shape[0] / original_batch_size)
-                # repeat the rest of the batch
-                # -- actor
-                old_actions_log_prob_batch = old_actions_log_prob_batch.repeat(num_aug, 1)
-                # -- critic
-                target_values_batch = target_values_batch.repeat(num_aug, 1)
-                advantages_batch = advantages_batch.repeat(num_aug, 1)
-                returns_batch = returns_batch.repeat(num_aug, 1)
+        # Initialize the task and the learned dynamics
+        task: DifferentiableTask = task_class(env=env, device=device, **task_cfg)
+        state = concatenate_observation_set(example, obs_groups, "state")
+        if concatenate_observation_set(example, obs_groups, "labels").shape[-1] != task.num_labels:
+            raise ValueError("Label observation width must equal task.num_labels.")
+        dynamics = RecurrentDynamics(task, obs_groups, state, env.num_actions, device=device, **world_model_cfg)
 
-            # Recompute actions log prob and entropy for current batch of transitions
-            # Note: we need to do this because we updated the policy with the new parameters
-            # -- actor
-            self.policy.act(obs_batch, masks=masks_batch, hidden_states=hid_states_batch[0])
-            actions_log_prob_batch = self.policy.get_actions_log_prob(actions_batch)
-            # -- critic
-            value_batch = self.policy.evaluate(obs_batch, masks=masks_batch, hidden_states=hid_states_batch[1])
-            # -- entropy
-            # we only keep the entropy of the first augmentation (the original one)
-            mu_batch = self.policy.action_mean[:original_batch_size]
-            sigma_batch = self.policy.action_std[:original_batch_size]
-            entropy_batch = self.policy.entropy[:original_batch_size]
+        # Check that the task synthesizes the observations of the actor and critic
+        imagined = task.actor_obs(
+            task.representation.unflatten(state),
+            concatenate_observation_set(example, obs_groups, "goal"),
+            concatenate_observation_set(example, obs_groups, "context"),
+            state.new_zeros(env.num_envs, task.action_history_length, env.num_actions),
+        )
+        for key in policy_obs_keys:
+            if key not in imagined or imagined[key].shape != example[key].shape:
+                raise ValueError(f"Imagined observation '{key}' must match its environment observation shape.")
 
-            # KL
-            if self.desired_kl is not None and self.schedule == "adaptive":
-                with torch.inference_mode():
-                    kl = torch.sum(
-                        torch.log(sigma_batch / old_sigma_batch + 1.0e-5)
-                        + (torch.square(old_sigma_batch) + torch.square(old_mu_batch - mu_batch))
-                        / (2.0 * torch.square(sigma_batch))
-                        - 0.5,
-                        axis=-1,
-                    )
-                    kl_mean = torch.mean(kl)
+        # Initialize the actor and critic
+        actor: MLPModel = actor_class(example, obs_groups, "actor", env.num_actions, **actor_cfg).to(device)
+        print(f"Actor Model: {actor}")
+        critic: MLPModel = critic_class(example, obs_groups, "critic", 1, **critic_cfg).to(device)
+        print(f"Critic Model: {critic}")
+        print(f"World Model: {dynamics.world_model}")
 
-                    # Reduce the KL divergence across all GPUs
-                    if self.is_multi_gpu:
-                        torch.distributed.all_reduce(kl_mean, op=torch.distributed.ReduceOp.SUM)
-                        kl_mean /= self.gpu_world_size
-
-                    # Update the learning rate
-                    # Perform this adaptation only on the main process
-                    # TODO: Is this needed? If KL-divergence is the "same" across all GPUs,
-                    #       then the learning rate should be the same across all GPUs.
-                    if self.gpu_global_rank == 0:
-                        if kl_mean > self.desired_kl * 2.0:
-                            self.learning_rate = max(1e-5, self.learning_rate / 1.5)
-                        elif kl_mean < self.desired_kl / 2.0 and kl_mean > 0.0:
-                            self.learning_rate = min(1e-2, self.learning_rate * 1.5)
-
-                    # Update the learning rate for all GPUs
-                    if self.is_multi_gpu:
-                        lr_tensor = torch.tensor(self.learning_rate, device=self.device)
-                        torch.distributed.broadcast(lr_tensor, src=0)
-                        self.learning_rate = lr_tensor.item()
-
-                    # Update the learning rate for all parameter groups
-                    for param_group in self.optimizer.param_groups:
-                        param_group["lr"] = self.learning_rate
-
-            # Surrogate loss
-            ratio = torch.exp(actions_log_prob_batch - torch.squeeze(old_actions_log_prob_batch))
-            surrogate = -torch.squeeze(advantages_batch) * ratio
-            surrogate_clipped = -torch.squeeze(advantages_batch) * torch.clamp(
-                ratio, 1.0 - self.clip_param, 1.0 + self.clip_param
+        # Initialize the storage of the real and imagined rollouts
+        policy_obs = example.select(*policy_obs_keys)
+        storage = RolloutStorage("rl", env.num_envs, cfg["num_steps_per_env"], policy_obs, [env.num_actions], device)
+        imagination_storage = None
+        if num_imagined_envs:
+            imagined_obs = TensorDict(
+                {key: value.new_zeros(num_imagined_envs, *value.shape[1:]) for key, value in policy_obs.items()},
+                batch_size=[num_imagined_envs],
+                device=device,
             )
-            surrogate_loss = torch.max(surrogate, surrogate_clipped).mean()
+            imagination_storage = RolloutStorage(
+                "rl", num_imagined_envs, horizon, imagined_obs, [env.num_actions], device
+            )
 
-            # Value function loss
-            if self.use_clipped_value_loss:
-                value_clipped = target_values_batch + (value_batch - target_values_batch).clamp(
-                    -self.clip_param, self.clip_param
-                )
-                value_losses = (value_batch - returns_batch).pow(2)
-                value_losses_clipped = (value_clipped - returns_batch).pow(2)
-                value_loss = torch.max(value_losses, value_losses_clipped).mean()
-            else:
-                value_loss = (returns_batch - value_batch).pow(2).mean()
+        # Initialize the algorithm
+        alg: MBPOPPO = alg_class(
+            actor,
+            critic,
+            storage,
+            task,
+            obs_groups,
+            dynamics,
+            imagination_storage,
+            device=device,
+            **alg_cfg,
+            multi_gpu_cfg=cfg["multi_gpu"],
+        )
 
-            loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy_batch.mean()
+        # Compile the algorithm's models if requested
+        alg.compile(cfg.get("torch_compile_mode"))
 
-            # Symmetry loss
-            if self.symmetry:
-                # obtain the symmetric actions
-                # if we did augmentation before then we don't need to augment again
-                if not self.symmetry["use_data_augmentation"]:
-                    data_augmentation_func = self.symmetry["data_augmentation_func"]
-                    obs_batch, _ = data_augmentation_func(obs=obs_batch, actions=None, env=self.symmetry["_env"])
-                    # compute number of augmentations per sample
-                    num_aug = int(obs_batch.shape[0] / original_batch_size)
+        return alg
 
-                # actions predicted by the actor for symmetrically-augmented observations
-                mean_actions_batch = self.policy.act_inference(obs_batch.detach().clone())
+    @property
+    def _updates_policy(self) -> bool:
+        """Whether the dynamics have been fitted long enough in this run to update the policy."""
+        return self.num_updates >= self.dynamics.num_warmup_iterations
 
-                # compute the symmetrically augmented actions
-                # note: we are assuming the first augmentation is the original one.
-                #   We do not use the action_batch from earlier since that action was sampled from the distribution.
-                #   However, the symmetry loss is computed using the mean of the distribution.
-                action_mean_orig = mean_actions_batch[:original_batch_size]
-                _, actions_mean_symm_batch = data_augmentation_func(
-                    obs=None, actions=action_mean_orig, env=self.symmetry["_env"]
-                )
+    @property
+    def _collects_real_rollouts(self) -> bool:
+        """Whether the policy is updated on the simulator rollout of the current iteration."""
+        return self.use_real_rollouts and self._updates_policy
 
-                # compute the loss (we skip the first augmentation as it is the original one)
-                mse_loss = torch.nn.MSELoss()
-                symmetry_loss = mse_loss(
-                    mean_actions_batch[original_batch_size:], actions_mean_symm_batch.detach()[original_batch_size:]
-                )
-                # add the loss to the total loss
-                if self.symmetry["use_mirror_loss"]:
-                    loss += self.symmetry["mirror_loss_coeff"] * symmetry_loss
-                else:
-                    symmetry_loss = symmetry_loss.detach()
-
-            # Random Network Distillation loss
-            # TODO: Move this processing to inside RND module.
-            if self.rnd:
-                # extract the rnd_state
-                # TODO: Check if we still need torch no grad. It is just an affine transformation.
-                with torch.no_grad():
-                    rnd_state_batch = self.rnd.get_rnd_state(obs_batch[:original_batch_size])
-                    rnd_state_batch = self.rnd.state_normalizer(rnd_state_batch)
-                # predict the embedding and the target
-                predicted_embedding = self.rnd.predictor(rnd_state_batch)
-                target_embedding = self.rnd.target(rnd_state_batch).detach()
-                # compute the loss as the mean squared error
-                mseloss = torch.nn.MSELoss()
-                rnd_loss = mseloss(predicted_embedding, target_embedding)
-
-            # Compute the gradients
-            # -- For PPO
-            self.optimizer.zero_grad()
+    def _update_world_model(self) -> tuple[dict[str, float], dict[str, float]]:
+        """Fit the world model to replay and return its mean losses and evaluation statistics."""
+        dynamics = self.dynamics
+        if not dynamics.ready:
+            return {}, {}
+        batches = []
+        for _ in range(dynamics.num_updates):
+            loss, metrics = dynamics.compute_loss()
+            self.world_model_optimizer.zero_grad()
             loss.backward()
-            # -- For RND
-            if self.rnd:
-                self.rnd_optimizer.zero_grad()  # type: ignore
-                rnd_loss.backward()
-
-            # Collect gradients from all GPUs
-            if self.is_multi_gpu:
-                self.reduce_parameters()
-
-            # Apply the gradients
-            # -- For PPO
-            nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
-            self.optimizer.step()
-            # -- For RND
-            if self.rnd_optimizer:
-                self.rnd_optimizer.step()
-
-            # Store the losses
-            mean_value_loss += value_loss.item()
-            mean_surrogate_loss += surrogate_loss.item()
-            mean_entropy += entropy_batch.mean().item()
-            # -- RND loss
-            if mean_rnd_loss is not None:
-                mean_rnd_loss += rnd_loss.item()
-            # -- Symmetry loss
-            if mean_symmetry_loss is not None:
-                mean_symmetry_loss += symmetry_loss.item()
-
-        # -- For PPO
-        num_updates = self.num_learning_epochs * self.num_mini_batches
-        mean_value_loss /= num_updates
-        mean_surrogate_loss /= num_updates
-        mean_entropy /= num_updates
-        # -- For RND
-        if mean_rnd_loss is not None:
-            mean_rnd_loss /= num_updates
-        # -- For Symmetry
-        if mean_symmetry_loss is not None:
-            mean_symmetry_loss /= num_updates
-        # -- Clear the storage
-        self.storage.clear()
-        if imagination:
-            self.imagination_storage.clear()
-
-        # construct the loss dictionary
+            nn.utils.clip_grad_norm_(dynamics.world_model.parameters(), self.max_grad_norm)
+            self.world_model_optimizer.step()
+            batches.append(metrics)
         loss_dict = {
-            "value_function": mean_value_loss,
-            "surrogate": mean_surrogate_loss,
-            "entropy": mean_entropy,
+            key.removesuffix("_loss"): torch.stack([metrics[key] for metrics in batches]).mean().item()
+            for key in (batches[0] if batches else ())
         }
-        if self.rnd:
-            loss_dict["rnd"] = mean_rnd_loss
-        if self.symmetry:
-            loss_dict["symmetry"] = mean_symmetry_loss
+        stats_dict = {}
+        if self.num_updates % dynamics.eval_interval == 0:
+            stats_dict = {f"MBPO/{key}": value.item() for key, value in dynamics.evaluate().items()}
+        return loss_dict, stats_dict
 
-        return loss_dict
+    @torch.inference_mode()
+    def _imagine(self) -> dict[str, float]:
+        """Collect an imagined rollout with the learned dynamics and compute its return targets."""
+        storage = self.imagination_storage
+        if self._rollout is None:
+            # Randomize initial episode lengths so that the imagined episodes do not time out together
+            self._rollout = self.dynamics.start_rollout(storage.num_envs)
+            self._imagined_episode_length.random_(self.max_imagined_episode_length)
+            self._imagined_episode_return.zero_()
+        real_storage, self.storage = self.storage, storage
+        mean_reward, mean_uncertainty, episode_lengths, episode_returns = 0.0, 0.0, [], []
+        try:
+            for _ in range(storage.num_transitions_per_env):
+                actions = super().act(self._rollout.observations.select(*self._policy_obs_keys))
+                self._rollout, rewards, termination_probs, uncertainty = self.dynamics.step(self._rollout, actions)
+                rewards = rewards + self.uncertainty_penalty_weight * uncertainty
+                self._imagined_episode_length += 1
+                self._imagined_episode_return += rewards
+                terminated = torch.bernoulli(termination_probs).bool()
+                time_outs = (self._imagined_episode_length >= self.max_imagined_episode_length) & ~terminated
+                dones = terminated | time_outs
+                super().process_env_step(self._rollout.observations, rewards, dones, {"time_outs": time_outs})
+                mean_reward += rewards.mean().item()
+                mean_uncertainty += uncertainty.mean().item()
+                done_ids = dones.nonzero().squeeze(-1)
+                if len(done_ids):
+                    episode_lengths.append(self._imagined_episode_length[done_ids].float())
+                    episode_returns.append(self._imagined_episode_return[done_ids])
+                    self._imagined_episode_length[done_ids] = 0
+                    self._imagined_episode_return[done_ids] = 0.0
+                    self._rollout = self.dynamics.reset_rollout(self._rollout, done_ids)
+            super().compute_returns(self._rollout.observations.select(*self._policy_obs_keys))
+        finally:
+            self.storage = real_storage
+        stats_dict = {
+            "MBPO/imagined_reward": mean_reward / storage.num_transitions_per_env,
+            "MBPO/epistemic_uncertainty": mean_uncertainty / storage.num_transitions_per_env,
+        }
+        if episode_lengths:
+            stats_dict["MBPO/imagined_episode_length"] = torch.cat(episode_lengths).mean().item()
+            stats_dict["MBPO/imagined_episode_return"] = torch.cat(episode_returns).mean().item()
+        return stats_dict
+
+
+class _JointRolloutStorage:
+    """View of several rollout storages as one for the PPO update."""
+
+    def __init__(self, storages: list[RolloutStorage]) -> None:
+        """Bind the storages whose mini-batches are concatenated."""
+        self.storages = storages
+
+    @property
+    def observations(self) -> TensorDict:
+        """Return the observations of all storages with shape (num_transitions, 1)."""
+        return torch.cat([storage.observations.flatten(0, 1) for storage in self.storages]).unsqueeze(1)
+
+    def mini_batch_generator(
+        self, num_mini_batches: int, num_epochs: int = 8
+    ) -> Generator[RolloutStorage.Batch, None, None]:
+        """Yield mini-batches that hold the same share of every storage."""
+        generators = [storage.mini_batch_generator(num_mini_batches, num_epochs) for storage in self.storages]
+        for batches in zip(*generators):
+            yield RolloutStorage.Batch(
+                observations=torch.cat([batch.observations for batch in batches]),
+                actions=torch.cat([batch.actions for batch in batches]),
+                values=torch.cat([batch.values for batch in batches]),
+                advantages=torch.cat([batch.advantages for batch in batches]),
+                returns=torch.cat([batch.returns for batch in batches]),
+                old_actions_log_prob=torch.cat([batch.old_actions_log_prob for batch in batches]),
+                old_distribution_params=tuple(
+                    torch.cat(params) for params in zip(*(batch.old_distribution_params for batch in batches))
+                ),
+            )
+
+    def clear(self) -> None:
+        """Reset the write cursor of every storage."""
+        for storage in self.storages:
+            storage.clear()
