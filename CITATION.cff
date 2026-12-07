@@ -3,7 +3,7 @@ title: "Model-Based RSL-RL"
 message: "If you use this work, please cite the following paper."
 repository-code: "https://github.com/leggedrobotics/rsl_rl_rwm"
 license: BSD-3-Clause
-version: 6.0.0.1
+version: 6.0.0.2
 type: software
 authors:
   - family-names: Li
