@@ -140,7 +140,8 @@ class RecurrentDynamics:
 
         The applied action is read from the successor's ``prev_action`` observation set when the environment reports
         it, e.g. when it replays a dataset, and from the transition otherwise. A successor that differs from the
-        following observation without an episode end marks an external state edit, at which forecasts stop.
+        following observation without an episode end marks an external state edit, at which forecasts stop. Only
+        environments that capture the successors before such edits on every step show them.
 
         Args:
             transition: State, goal, context and actions at the start of the transition.

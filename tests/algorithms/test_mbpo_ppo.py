@@ -12,6 +12,8 @@ import pathlib
 import torch
 from typing import ClassVar
 
+import pytest
+
 from rsl_rl.algorithms import MBPOPPO
 from rsl_rl.runners import OnPolicyRunner
 from tests.algorithms.test_shac import ScalarEnv, ScalarTask
@@ -105,6 +107,51 @@ def test_world_model_is_fitted_to_episodes_shorter_than_its_windows() -> None:
     world_model = copy.deepcopy(alg.dynamics.world_model.state_dict())
     runner.learn(1)
     assert _parameters_changed(world_model, alg.dynamics.world_model)
+
+
+def test_final_observations_are_required_for_dones_and_every_step_capture() -> None:
+    """A done or an every-step flag without final observations cannot record the physical successor."""
+    env = ScalarEnv()
+    alg: MBPOPPO = OnPolicyRunner(env, _cfg()).alg  # type: ignore
+    alg.act(env.get_observations())
+    with pytest.raises(ValueError, match="final_obs"):
+        alg.process_env_step(env.get_observations(), torch.zeros(4), torch.ones(4), {})
+    with pytest.raises(ValueError, match="final_obs"):
+        alg.process_env_step(env.get_observations(), torch.zeros(4), torch.zeros(4), {"final_obs_every_step": True})
+
+
+def test_done_only_final_observations_use_returned_successors() -> None:
+    """Without every-step capture, done rows take final observations and pushes stay in the model targets."""
+    torch.manual_seed(0)
+    env = ScalarEnv(pushes=True, every_step=False)
+    alg: MBPOPPO = OnPolicyRunner(env, _cfg(use_real_rollouts=False)).alg  # type: ignore
+    obs = env.get_observations()
+    with torch.inference_mode():
+        for _ in range(6):
+            obs, rewards, dones, extras = env.step(alg.act(obs))
+            alg.process_env_step(obs, rewards, dones, extras)
+    data = alg.dynamics.storage.transitions[:6]
+    done = data["dones"]
+    assert not data["window_break"].any() and done.any() and not done.all()
+    # the environment moves by 0.2 times the action and pushes every unfinished episode by 10
+    increment = data["next_state"] - data["state"] - 0.2 * data["actions"]
+    assert torch.allclose(increment[~done], torch.tensor(10.0), atol=1e-4)
+    assert torch.allclose(increment[done], torch.tensor(0.0), atol=1e-4)
+
+
+def test_every_step_final_observations_cut_world_model_windows_at_pushes() -> None:
+    """With every-step capture, successors precede pushes, which end the model-fitting windows."""
+    torch.manual_seed(0)
+    env = ScalarEnv(pushes=True)
+    alg: MBPOPPO = OnPolicyRunner(env, _cfg(use_real_rollouts=False)).alg  # type: ignore
+    obs = env.get_observations()
+    with torch.inference_mode():
+        for _ in range(4):
+            obs, rewards, dones, extras = env.step(alg.act(obs))
+            alg.process_env_step(obs, rewards, dones, extras)
+    data = alg.dynamics.storage.transitions[:4]
+    assert data["window_break"].all()
+    assert torch.allclose(data["next_state"] - data["state"], 0.2 * data["actions"], atol=1e-4)
 
 
 class _LookaheadTask(ScalarTask):
