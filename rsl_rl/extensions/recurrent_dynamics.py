@@ -38,7 +38,9 @@ class RecurrentDynamics:
     and external state edits, so every replayed transition is fitted equally often. With a ``label_lookahead`` above
     one, the task's ``label_targets`` forms the label targets of a step from its labels and those of the following
     steps, e.g. to predict a termination before it happens. Imagined rollouts start from replayed histories, follow
-    one ensemble member per rollout and report the disagreement between the members as epistemic uncertainty.
+    one ensemble member per rollout and report the disagreement between the members as epistemic uncertainty. A
+    recorded dataset, which the task loads with ``load_dataset``, can be combined with the experience of the run. It
+    is placed in the replay before the first step, e.g. to keep events in replay that the run itself rarely shows.
 
     References:
         - Li et al. "Robotic World Model: A Neural Network Simulator for Robust Policy Optimization in Robotics."
@@ -68,6 +70,7 @@ class RecurrentDynamics:
         eval_trajectory_length: int = 400,
         eval_interval: int = 50,
         load_path: str | None = None,
+        dataset_path: str | None = None,
         device: str = "cpu",
     ) -> None:
         """Build the predictor from a sample state and allocate replay on the first real step.
@@ -94,6 +97,9 @@ class RecurrentDynamics:
             eval_trajectory_length: Number of steps of the evaluated forecasts.
             eval_interval: Learner iterations between forecast evaluations.
             load_path: Checkpoint from which the world model is initialized.
+            dataset_path: Recorded dataset that is combined with the experience of the run in replay. The task
+                implements ``load_dataset``, which returns its transitions in recorded order. Replay holds them
+                in one equally long segment per environment and overwrites them first when it is full.
             device: Device of the world model and replay.
         """
         if history_length < 1 or window_length < 1 or label_lookahead < 1:
@@ -129,6 +135,16 @@ class RecurrentDynamics:
             device=device,
         )
         self._state_bounds: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._dataset: TensorDict | None = None
+        if dataset_path is not None:
+            dataset = task.load_dataset(dataset_path).to(device)
+            num_steps = len(dataset) // state.shape[0]
+            if num_steps == 0:
+                raise ValueError("The dataset must hold at least one transition per environment.")
+            self._dataset = dataset[: num_steps * state.shape[0]].reshape(state.shape[0], num_steps)
+            self._dataset["window_break"] = torch.zeros_like(self._dataset["dones"])
+            self._dataset["dones"][:, -1] = True
+            self._add_dataset()
 
     @property
     def ready(self) -> bool:
@@ -169,9 +185,10 @@ class RecurrentDynamics:
         self._state_bounds = None
 
     def clear(self) -> None:
-        """Discard replay after loading a checkpoint."""
+        """Discard the experience in replay after loading a checkpoint. The dataset stays."""
         self.storage.clear()
         self._state_bounds = None
+        self._add_dataset()
 
     def start_rollout(self, batch_size: int) -> RecurrentRolloutState:
         """Start imagined rollouts at replayed states with model memory warmed up on their real history.
@@ -337,6 +354,12 @@ class RecurrentDynamics:
         observations = self.task.actor_obs(state, goal, context, action_history)
         observations["policy"] = self.task.add_noise(observations["policy"])
         return observations
+
+    def _add_dataset(self) -> None:
+        """Write the segments of the dataset into replay, ahead of the experience of the run."""
+        if self._dataset is not None:
+            for step in range(self._dataset.shape[1]):
+                self.storage.add_transition(self._dataset[:, step])
 
     def _get_state_bounds(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the range of the replayed successor states, widened by the margin on both sides."""

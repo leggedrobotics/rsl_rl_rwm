@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import pathlib
 import torch
+from tensordict import TensorDict
 from typing import ClassVar
 
 import pytest
@@ -39,6 +40,7 @@ def _cfg(**options: object) -> dict:
         "eval_trajectory_length": 2,
         "eval_interval": 1,
         "load_path": None,
+        "dataset_path": None,
     }
     algorithm = {
         "class_name": "MBPOPPO",
@@ -207,6 +209,31 @@ def test_checkpoint_provides_only_the_policy_when_the_world_model_has_another_so
     alg.load(policy_source.save(), None, True)
     assert not _parameters_changed(world_model, alg.dynamics.world_model)
     assert not _parameters_changed(policy_source.actor.state_dict(), alg.actor)
+
+
+def test_dataset_is_combined_with_the_experience_in_replay() -> None:
+    """A dataset is in replay before the first step and after loading a checkpoint, ahead of the experience."""
+
+    class DatasetTask(ScalarTask):
+        def load_dataset(self, path: str) -> TensorDict:
+            names = ("state", "goal", "context", "actions", "next_state", "labels")
+            dataset = {name: torch.full((9, 1), 2.0) for name in names}
+            return TensorDict({**dataset, "dones": torch.zeros(9, dtype=torch.bool)}, batch_size=[9])
+
+    torch.manual_seed(0)
+    runner = OnPolicyRunner(ScalarEnv(), _cfg(task_cfg={"class_name": DatasetTask}, dataset_path="dataset"))
+    alg: MBPOPPO = runner.alg  # type: ignore
+    storage = alg.dynamics.storage
+    assert storage.num_steps == 2
+    assert torch.equal(storage.transitions["state"][:2], torch.full((2, 4, 1), 2.0))
+    assert storage.transitions["dones"][:2].tolist() == [[False] * 4, [True] * 4]
+    alg.load(alg.save(), None, True)
+    assert storage.num_steps == 2
+    world_model = copy.deepcopy(alg.dynamics.world_model.state_dict())
+    runner.learn(1)
+    assert storage.num_steps == 5
+    assert torch.equal(storage.transitions["state"][:2], torch.full((2, 4, 1), 2.0))
+    assert _parameters_changed(world_model, alg.dynamics.world_model)
 
 
 def test_checkpoint_provides_only_the_world_model_when_the_policy_is_not_loaded() -> None:
